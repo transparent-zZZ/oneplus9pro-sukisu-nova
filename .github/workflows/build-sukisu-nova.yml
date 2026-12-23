@@ -20,17 +20,18 @@ on:
         required: true
         default: 'oplus/sm8350v_15.0.0_oneplus_9Pro'
       sukisu_branch:
-        description: 'SukiSU-Nova branch (builtin-new supports hookless ARM64)'
+        description: 'SukiSU-Nova branch'
         required: true
         default: 'builtin-new'
       hook_method:
-        description: 'SukiSU-Nova hook method for 5.4 Non-GKI'
+        description: 'SukiSU-Nova hook method for 5.4 Non-GKI (manual recommended on SM8350)'
         required: true
         type: choice
-        default: 'arm64_bl'
+        default: 'manual'
         options:
-          - arm64_bl
+          - manual
           - syscall_table
+          - arm64_bl
       enable_kpm:
         description: 'Enable KPM (experimental on 5.4, disable for best stability)'
         required: true
@@ -96,16 +97,71 @@ jobs:
 
           ls -la "$SRC_ROOT/kernel/msm-5.4/kernel/sched_assist/Kconfig"
 
-      - name: Integrate SukiSU Nova (${{ inputs.sukisu_branch }})
+      - name: Integrate SukiSU Nova (${{ inputs.sukisu_branch }} / ${{ inputs.hook_method }})
         working-directory: ${{ github.workspace }}/src/kernel/msm-5.4
         run: |
-          # Disable legacy KernelSU manual hooks baked into toraidl's SM8350 tree
-          # (SukiSU Nova builtin-new uses hookless ARM64 branch-link / syscall-table hijacking)
-          for f in fs/open.c fs/read_write.c fs/stat.c fs/exec.c fs/devpts/inode.c drivers/input/input.c; do
-            if [ -f "$f" ]; then
-              sed -i 's/^#ifdef CONFIG_KSU$/#ifdef CONFIG_KSU_LEGACY_HOOK_DISABLED/g' "$f"
-            fi
-          done
+          if [ "${{ inputs.hook_method }}" = "manual" ]; then
+            # Keep existing fs/open.c (ksu_handle_faccessat) and fs/stat.c (ksu_handle_stat),
+            # disable unused legacy devpts/input hooks, and update reboot/exec/read hooks to match SukiSU Nova builtin-new.
+            for f in fs/devpts/inode.c drivers/input/input.c; do
+              if [ -f "$f" ]; then
+                sed -i 's/^#ifdef CONFIG_KSU$/#ifdef CONFIG_KSU_LEGACY_HOOK_DISABLED/g' "$f"
+              fi
+            done
+
+            python3 - << 'PYEOF'
+          from pathlib import Path
+
+          # 1. kernel/reboot.c: add ksu_handle_sys_reboot at start of SYSCALL_DEFINE4(reboot, ...)
+          p = Path("kernel/reboot.c")
+          s = p.read_text()
+          target = "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n\t\tvoid __user *, arg)\n{\n\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n\tchar buffer[256];\n\tint ret = 0;\n"
+          repl = (
+              "#ifdef CONFIG_KSU\n"
+              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+              "#endif\n\n"
+              + target
+              + "\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+          )
+          assert target in s, "reboot.c target not found"
+          p.write_text(s.replace(target, repl, 1))
+
+          # 2. fs/read_write.c: call ksu_handle_sys_read(fd)
+          p = Path("fs/read_write.c")
+          s = p.read_text()
+          old_decl = "#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr,\n\t\t\tsize_t *count_ptr);\n#endif"
+          new_decl = "#ifdef CONFIG_KSU\nextern void ksu_handle_sys_read(unsigned int fd);\n#endif"
+          assert old_decl in s, "read_write.c decl not found"
+          s = s.replace(old_decl, new_decl, 1)
+          old_call = "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook)) \n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif"
+          new_call = "#ifdef CONFIG_KSU\n\tksu_handle_sys_read(fd);\n#endif"
+          assert old_call in s, "read_write.c call not found"
+          p.write_text(s.replace(old_call, new_call, 1))
+
+          # 3. fs/exec.c: call ksu_handle_execveat in do_execve and compat_do_execve
+          p = Path("fs/exec.c")
+          s = p.read_text()
+          old_edecl = "#ifdef CONFIG_KSU\nextern bool ksu_execveat_hook __read_mostly;\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n\t\t\tvoid *envp, int *flags);\nextern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,\n\t\t\t\t void *argv, void *envp, int *flags);\n#endif"
+          new_edecl = "#ifdef CONFIG_KSU\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n\t\t\tvoid *envp, int *flags);\n#endif"
+          assert old_edecl in s, "exec.c decl not found"
+          s = s.replace(old_edecl, new_edecl, 1)
+          old_ecall1 = "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_execveat_hook))\n\t\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n\telse\n\t\tksu_handle_execveat_sucompat((int *)AT_FDCWD, &filename, NULL, NULL, NULL);\n#endif"
+          new_ecall1 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif"
+          assert old_ecall1 in s, "exec.c do_execve call not found"
+          s = s.replace(old_ecall1, new_ecall1, 1)
+          old_ecall2 = "#ifdef CONFIG_KSU\n\tif (!ksu_execveat_hook)\n\t\tksu_handle_execveat_sucompat((int *)AT_FDCWD, &filename, NULL, NULL, NULL); /* 32-bit su */\n#endif"
+          new_ecall2 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif"
+          assert old_ecall2 in s, "exec.c compat_do_execve call not found"
+          p.write_text(s.replace(old_ecall2, new_ecall2, 1))
+          print("All compile-time SukiSU Nova static hooks patched cleanly!")
+          PYEOF
+          else
+            for f in fs/open.c fs/read_write.c fs/stat.c fs/exec.c fs/devpts/inode.c drivers/input/input.c; do
+              if [ -f "$f" ]; then
+                sed -i 's/^#ifdef CONFIG_KSU$/#ifdef CONFIG_KSU_LEGACY_HOOK_DISABLED/g' "$f"
+              fi
+            done
+          fi
 
           git clone --depth=1 --branch "${{ inputs.sukisu_branch }}" \
             https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
@@ -168,7 +224,11 @@ jobs:
             -e KALLSYMS \
             -e KALLSYMS_ALL
 
-          if [ "${{ inputs.hook_method }}" = "arm64_bl" ]; then
+          if [ "${{ inputs.hook_method }}" = "manual" ]; then
+            ./scripts/config --file out/.config \
+              -d KSU_HACK_ARM64_BRANCH_LINK \
+              -d KSU_TAMPER_SYSCALL_TABLE
+          elif [ "${{ inputs.hook_method }}" = "arm64_bl" ]; then
             ./scripts/config --file out/.config \
               -e KSU_HACK_ARM64_BRANCH_LINK \
               -d KSU_TAMPER_SYSCALL_TABLE
