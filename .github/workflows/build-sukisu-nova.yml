@@ -99,6 +99,14 @@ jobs:
       - name: Integrate SukiSU Nova (${{ inputs.sukisu_branch }})
         working-directory: ${{ github.workspace }}/src/kernel/msm-5.4
         run: |
+          # Disable legacy KernelSU manual hooks baked into toraidl's SM8350 tree
+          # (SukiSU Nova builtin-new uses hookless ARM64 branch-link / syscall-table hijacking)
+          for f in fs/open.c fs/read_write.c fs/stat.c fs/exec.c fs/devpts/inode.c drivers/input/input.c; do
+            if [ -f "$f" ]; then
+              sed -i 's/^#ifdef CONFIG_KSU$/#ifdef CONFIG_KSU_LEGACY_HOOK_DISABLED/g' "$f"
+            fi
+          done
+
           git clone --depth=1 --branch "${{ inputs.sukisu_branch }}" \
             https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
           ln -sf ../KernelSU/kernel drivers/kernelsu
