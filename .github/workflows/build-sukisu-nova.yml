@@ -1,0 +1,235 @@
+name: Build OnePlus 9 Pro SukiSU Nova Kernel (5.4.254)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Kernel source Git repository URL'
+        required: true
+        default: 'https://github.com/toraidl/android_kernel_oppo_sm8350.git'
+      kernel_branch:
+        description: 'Kernel source Git branch'
+        required: true
+        default: 'oneplus/sm8350v_15.0.0_oneplus9pro'
+      sukisu_branch:
+        description: 'SukiSU-Nova branch (builtin-new supports hookless ARM64)'
+        required: true
+        default: 'builtin-new'
+      hook_method:
+        description: 'SukiSU-Nova hook method for 5.4 Non-GKI'
+        required: true
+        type: choice
+        default: 'arm64_bl'
+        options:
+          - arm64_bl
+          - syscall_table
+      enable_kpm:
+        description: 'Enable KPM (experimental on 5.4, disable for best stability)'
+        required: true
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Also publish compiled AnyKernel3 zip as a GitHub Release'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build OnePlus 9 Pro (LE2120 / 5.4.254) SukiSU Nova
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libncurses-dev libssl-dev lld lz4 python3 \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu \
+            unzip xz-utils zip
+
+      - name: Download AOSP Clang r416183b (12.0.5)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/toolchain/clang-r416183b"
+          curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
+            -o "$GITHUB_WORKSPACE/clang-r416183b.tar.gz"
+          tar -xzf "$GITHUB_WORKSPACE/clang-r416183b.tar.gz" -C "$GITHUB_WORKSPACE/toolchain/clang-r416183b"
+          rm -f "$GITHUB_WORKSPACE/clang-r416183b.tar.gz"
+          "$GITHUB_WORKSPACE/toolchain/clang-r416183b/bin/clang" --version
+
+      - name: Clone OnePlus 9 Pro 5.4.254 kernel source
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" "$GITHUB_WORKSPACE/kernel"
+
+      - name: Integrate SukiSU Nova (${{ inputs.sukisu_branch }})
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          git clone --depth=1 --branch "${{ inputs.sukisu_branch }}" \
+            https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          ln -sf ../KernelSU/kernel drivers/kernelsu
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          fi
+          if ! grep -q 'kernelsu' drivers/Makefile; then
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          fi
+          echo "SukiSU Nova integrated:"
+          git -C KernelSU log -1 --oneline
+
+      - name: Configure lahaina-qgki defconfig + SukiSU Nova
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/clang-r416183b/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          ./scripts/gki/generate_defconfig.sh vendor/lahaina-qgki_defconfig
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            HOSTCC=clang
+            HOSTCXX=clang++
+            HOSTLD=ld.lld
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
+
+          make "${MAKE_ARGS[@]}" vendor/lahaina-qgki_defconfig
+
+          # SukiSU Nova core options
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -e KSU_LSM_SECURITY_HOOKS \
+            -e KSU_FEATURE_ADBROOT \
+            -d KSU_DEBUG \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL
+
+          if [ "${{ inputs.hook_method }}" = "arm64_bl" ]; then
+            ./scripts/config --file out/.config \
+              -e KSU_HACK_ARM64_BRANCH_LINK \
+              -d KSU_TAMPER_SYSCALL_TABLE
+          else
+            ./scripts/config --file out/.config \
+              -d KSU_HACK_ARM64_BRANCH_LINK \
+              -e KSU_TAMPER_SYSCALL_TABLE
+          fi
+
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            ./scripts/config --file out/.config -e KPM
+          else
+            ./scripts/config --file out/.config -d KPM
+          fi
+
+          # Preserve -qgki localversion for ColorOS 14 vendor module compatibility
+          ./scripts/config --file out/.config \
+            --set-str LOCALVERSION "-qgki"
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verified KSU config ==="
+          grep -E 'CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_LOCALVERSION' out/.config || true
+
+      - name: Build kernel Image
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/clang-r416183b/bin:$PATH"
+          export ARCH=arm64
+          export KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            HOSTCC=clang \
+            HOSTCXX=clang++ \
+            HOSTLD=ld.lld \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            Image
+
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Optional KPM patch_linux
+        if: ${{ inputs.enable_kpm == true }}
+        working-directory: ${{ github.workspace }}/kernel/out/arch/arm64/boot
+        run: |
+          curl -fSL "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/latest/download/patch_linux" -o patch_linux
+          chmod +x patch_linux
+          ./patch_linux
+          if [ -f oImage ]; then
+            mv oImage Image
+            echo "KPM patch_linux applied successfully."
+          else
+            echo "::error::patch_linux did not produce oImage"
+            exit 1
+          fi
+
+      - name: Package AnyKernel3 zip (Image-only, keeps stock DTB/DTBO)
+        run: |
+          git clone --depth=1 https://github.com/toraidl/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+          rm -rf "$GITHUB_WORKSPACE/AnyKernel3/.git" "$GITHUB_WORKSPACE/AnyKernel3/.github"
+          cp "$GITHUB_WORKSPACE/anykernel/anykernel.sh" "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          cp "$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+
+          BUILD_DATE=$(date +%Y%m%d-%H%M)
+          KPM_SUFFIX=""
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            KPM_SUFFIX="-KPM"
+          fi
+          ZIP_NAME="AnyKernel3-OnePlus9Pro-SukiSU-Nova-5.4.254-${{ inputs.hook_method }}${KPM_SUFFIX}-${BUILD_DATE}.zip"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${BUILD_DATE}" >> "$GITHUB_ENV"
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          zip -r9 "$GITHUB_WORKSPACE/${ZIP_NAME}" . -x '*.git*' 'README.md' '*placeholder'
+          ls -lh "$GITHUB_WORKSPACE/${ZIP_NAME}"
+
+      - name: Upload AnyKernel3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePlus9Pro-SukiSU-Nova-5.4.254
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sukisu-nova-${{ env.BUILD_DATE }}
+          name: OnePlus 9 Pro SukiSU Nova 5.4.254 (${{ env.BUILD_DATE }})
+          body: |
+            - **Device**: OnePlus 9 Pro (`LE2120` / `lemonadep` / `sm8350`)
+            - **Kernel**: `5.4.254-qgki` (`${{ inputs.kernel_branch }}`)
+            - **Root**: SukiSU Nova (`${{ inputs.sukisu_branch }}`, hook: `${{ inputs.hook_method }}`, KPM: `${{ inputs.enable_kpm }}`)
+            - **Package**: Image-only AnyKernel3 (preserves stock ColorOS 14 DTB/DTBO and `vendor_boot`)
+          files: ${{ github.workspace }}/${{ env.ZIP_NAME }}
